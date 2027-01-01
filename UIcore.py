@@ -7,9 +7,6 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 
 load_dotenv()
 
-# if "GOOGLE_API_KEY" in st.secrets:
-#     os.environ["GOOGLE_API_KEY"] = st.secrets["GOOGLE_API_KEY"]
-
 def get_api_key(name: str = "GOOGLE_API_KEY"):
     value = os.getenv(name)
     if value:
