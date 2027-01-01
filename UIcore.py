@@ -1,19 +1,23 @@
+import html
 import os
 import time
+from typing import List, Optional
+
 import streamlit as st
 from dotenv import load_dotenv
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langchain_core.output_parsers import StrOutputParser
-from langchain_core.runnables import RunnableConfig
+from langchain_core.output_parsers import PydanticOutputParser
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_google_genai import ChatGoogleGenerativeAI
+from pydantic import BaseModel, Field
 
 load_dotenv()
 
 MODEL_CANDIDATES = [
-    "gemini-3.5-flash",
+    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.4-flash",
     "gemini-3.6-flash",
-    "gemini-3.8-flash"
+    "gemini-3.5-flash",
 ]
 
 TRANSIENT_TOKENS = (
@@ -25,32 +29,8 @@ TRANSIENT_TOKENS = (
     "DEADLINE",
 )
 
-MODES = {
-    1: {
-        "label": "1 • Angry Mode",
-        "badge": "Angry Mode",
-        "icon": "🔥",
-        "desc": "Aggressive, impatient, and blunt responses.",
-        "system": "You are an angry AI agent. You respond aggressively and impatiently.",
-    },
-    2: {
-        "label": "2 • Funny Mode",
-        "badge": "Funny Mode",
-        "icon": "😂",
-        "desc": "Playful humor, jokes, and witty comebacks.",
-        "system": "You are a very funny AI agent. You respond with humor and jokes.",
-    },
-    3: {
-        "label": "3 • Sad Mode",
-        "badge": "Sad Mode",
-        "icon": "🌧️",
-        "desc": "Melancholic, dramatic, and gloomy replies.",
-        "system": "You are a sad AI agent. You respond with sadness.",
-    },
-}
 
-
-def get_api_key(name: str = "GOOGLE_API_KEY"):
+def get_api_key(name: str = "GOOGLE_API_KEY") -> Optional[str]:
     value = os.getenv(name)
     if value:
         return value
@@ -60,22 +40,53 @@ def get_api_key(name: str = "GOOGLE_API_KEY"):
         return None
 
 
-def invoke_with_retry(messages, api_key: str) -> str:
+def extract_text_content(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in content
+        )
+    return str(content)
+
+
+class Movie(BaseModel):
+    title: str = Field(description="Movie title")
+    release_year: Optional[int] = Field(default=None, description="Release year")
+    genre: List[str] = Field(default_factory=list, description="List of genres")
+    director: Optional[str] = Field(default=None, description="Director name")
+    cast: List[str] = Field(default_factory=list, description="Main cast members")
+    rating: Optional[float] = Field(default=None, description="Rating score")
+    summary: str = Field(description="Short summary of the movie")
+
+
+@st.cache_resource
+def get_prompt_and_parser():
+    parser = PydanticOutputParser(pydantic_object=Movie)
+    prompt = ChatPromptTemplate.from_messages([
+        (
+            "system",
+            "Extract movie information from the paragraph.\n{format_instructions}",
+        ),
+        ("human", "{paragraph}"),
+    ]).partial(format_instructions=parser.get_format_instructions())
+    return prompt, parser
+
+
+def invoke_with_retry(formatted_prompt, api_key: str) -> str:
     last_err = None
     for model_name in MODEL_CANDIDATES:
-        llm = ChatGoogleGenerativeAI(
+        model = ChatGoogleGenerativeAI(
             model=model_name,
             api_key=api_key,
             max_retries=2,
             timeout=45,
         )
-        chain = llm | StrOutputParser()
         for attempt in range(2):
             try:
-                return chain.invoke(
-                    messages,
-                    config=RunnableConfig(run_name=f"mood_ai_{model_name}"),
-                )
+                raw_response = model.invoke(formatted_prompt)
+                return extract_text_content(raw_response.content)
             except Exception as exc:
                 last_err = exc
                 msg = str(exc).upper()
@@ -85,89 +96,120 @@ def invoke_with_retry(messages, api_key: str) -> str:
     raise last_err
 
 
+def render_movie_card(movie_data: Movie):
+    genres_html = (
+        "".join(
+            f"<span class='badge'>{html.escape(g)}</span>"
+            for g in movie_data.genre
+        )
+        if movie_data.genre
+        else "—"
+    )
+    cast_html = (
+        "".join(
+            f"<span class='badge'>{html.escape(c)}</span>"
+            for c in movie_data.cast
+        )
+        if movie_data.cast
+        else "—"
+    )
+    title_text = html.escape(movie_data.title)
+    release_year_text = (
+        html.escape(str(movie_data.release_year))
+        if movie_data.release_year is not None
+        else "—"
+    )
+    director_text = (
+        html.escape(movie_data.director) if movie_data.director else "—"
+    )
+    rating_text = (
+        html.escape(str(movie_data.rating))
+        if movie_data.rating is not None
+        else "—"
+    )
+    summary_text = html.escape(movie_data.summary)
+
+    st.markdown(
+        f"""
+        <div class="result-card">
+            <div class="field-label">Title</div>
+            <div class="field-value"><strong>{title_text}</strong></div>
+            <div class="field-label">Release Year</div>
+            <div class="field-value">{release_year_text}</div>
+            <div class="field-label">Director</div>
+            <div class="field-value">{director_text}</div>
+            <div class="field-label">Rating</div>
+            <div class="field-value">{rating_text}</div>
+            <div class="field-label">Genre</div>
+            <div class="field-value">{genres_html}</div>
+            <div class="field-label">Cast</div>
+            <div class="field-value">{cast_html}</div>
+            <div class="field-label">Summary</div>
+            <div class="field-value" style="margin-bottom: 0;">{summary_text}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 st.set_page_config(
-    page_title="Mood AI Agent",
-    page_icon="🎭",
+    page_title="Movie Info Extractor",
+    page_icon="🎬",
     layout="centered",
-    initial_sidebar_state="collapsed",
 )
 
 st.markdown(
     """
-<style>
-.stApp {
-    background: radial-gradient(circle at top, #052e23 0%, #090d0c 55%, #070908 100%);
-}
-.main-header {
-    background: linear-gradient(135deg, rgba(6, 78, 59, 0.92) 0%, rgba(4, 120, 87, 0.85) 100%);
-    padding: 1.35rem 1.5rem;
-    border-radius: 16px;
-    border: 1px solid rgba(110, 231, 183, 0.28);
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
-    margin-bottom: 1.25rem;
-}
-.main-header h1 {
-    margin: 0;
-    font-size: 1.65rem;
-    font-weight: 700;
-    color: #ecfdf5;
-    letter-spacing: -0.01em;
-}
-.main-header p {
-    margin: 0.35rem 0 0;
-    color: #a7f3d0;
-    font-size: 0.92rem;
-}
-.status-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-    background: rgba(16, 185, 129, 0.08);
-    border: 1px solid rgba(110, 231, 183, 0.2);
-    border-radius: 12px;
-    padding: 0.65rem 1rem;
-    margin-bottom: 1rem;
-}
-.mode-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.4rem;
-    padding: 0.28rem 0.78rem;
-    border-radius: 999px;
-    background: rgba(16, 185, 129, 0.2);
-    border: 1px solid rgba(110, 231, 183, 0.45);
-    color: #6ee7b7;
-    font-size: 0.84rem;
-    font-weight: 600;
-}
-.hint-text {
-    color: #9ca3af;
-    font-size: 0.82rem;
-}
-.mode-card {
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(110, 231, 183, 0.16);
-    border-radius: 12px;
-    padding: 0.85rem 1rem;
-    margin-bottom: 0.6rem;
-}
-.mode-card-title {
-    color: #ecfdf5;
-    font-weight: 600;
-    font-size: 0.95rem;
-}
-.mode-card-desc {
-    color: #a7f3d0;
-    font-size: 0.83rem;
-    margin-top: 0.15rem;
-}
-</style>
-<div class="main-header">
-    <h1>🎭 Mood AI Agent</h1>
-    <p>Pick a personality mode to start chatting • Type <b>0</b> to exit</p>
-</div>
-""",
+    <style>
+        .main-header {
+            background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+            padding: 1.5rem 1.75rem;
+            border-radius: 14px;
+            border: 1px solid #334155;
+            margin-bottom: 1.25rem;
+        }
+        .main-header h1 {
+            margin: 0;
+            font-size: 1.75rem;
+            color: #f8fafc;
+        }
+        .main-header p {
+            margin: 0.35rem 0 0 0;
+            color: #94a3b8;
+            font-size: 0.95rem;
+        }
+        .result-card {
+            background-color: #1e293b;
+            border: 1px solid #334155;
+            border-radius: 12px;
+            padding: 1.25rem;
+            margin-top: 1rem;
+        }
+        .field-label {
+            color: #94a3b8;
+            font-size: 0.8rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            margin-bottom: 0.25rem;
+        }
+        .field-value {
+            color: #f8fafc;
+            font-size: 1rem;
+            margin-bottom: 0.9rem;
+        }
+        .badge {
+            display: inline-block;
+            background-color: #0f172a;
+            color: #38bdf8;
+            border: 1px solid #1e3a5f;
+            padding: 0.2rem 0.6rem;
+            border-radius: 999px;
+            font-size: 0.85rem;
+            margin-right: 0.35rem;
+            margin-bottom: 0.35rem;
+        }
+    </style>
+    """,
     unsafe_allow_html=True,
 )
 
@@ -180,109 +222,50 @@ else:
     )
     st.stop()
 
-if "choice" not in st.session_state:
-    st.session_state.choice = None
+st.markdown(
+    """
+    <div class="main-header">
+        <h1>🎬 Movie Info Extractor</h1>
+        <p>Paste a movie paragraph to extract structured details using LangChain and Gemini.</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
-if "messages" not in st.session_state:
-    st.session_state.messages = []
+para = st.text_area(
+    "Give your paragraph",
+    height=170,
+    placeholder="Enter a paragraph describing a movie...",
+)
 
-if "exited" not in st.session_state:
-    st.session_state.exited = False
+col1, col2 = st.columns(2)
+extract_movie_clicked = col1.button(
+    "Extract Movie Info", type="primary", use_container_width=True
+)
+extract_data_clicked = col2.button(
+    "Extract Data", use_container_width=True
+)
 
-
-def reset_mood(clear_history: bool = True):
-    """Return to mode selection and optionally clear chat messages."""
-    st.session_state.choice = None
-    st.session_state.exited = False
-    if clear_history:
-        st.session_state.messages = []
-
-
-# Step 1: Mode selection screen
-if st.session_state.choice is None:
-    st.subheader("Choose your AI mode")
-
-    for mode_id, info in MODES.items():
-        st.markdown(
-            f"""
-<div class="mode-card">
-    <div class="mode-card-title">{info["icon"]} {info["label"]}</div>
-    <div class="mode-card-desc">{info["desc"]}</div>
-</div>
-""",
-            unsafe_allow_html=True,
-        )
-
-    selected_choice = st.radio(
-        "Tell your response:-",
-        options=[1, 2, 3],
-        format_func=lambda x: MODES[x]["label"],
-        horizontal=True,
-    )
-
-    if st.button("Start Chat", type="primary", use_container_width=True):
-        st.session_state.choice = selected_choice
-        st.session_state.messages = []
-        st.rerun()
-
-# Step 2: Chat screen
-else:
-    current_mode = MODES[st.session_state.choice]
-
-    col_status, col_btn = st.columns([3, 1], vertical_alignment="center")
-    with col_status:
-        st.markdown(
-            f"""
-<div class="status-bar">
-    <span class="mode-pill">{current_mode["icon"]} Active: {current_mode["badge"]}</span>
-    <span class="hint-text">Enter <b>0</b> to end</span>
-</div>
-""",
-            unsafe_allow_html=True,
-        )
-    with col_btn:
-        if st.button("🔄 Reset Mood", use_container_width=True):
-            reset_mood(clear_history=True)
-            st.rerun()
-
-    for msg in st.session_state.messages:
-        if isinstance(msg, HumanMessage):
-            with st.chat_message("user", avatar="🧑"):
-                st.write(msg.content)
-        elif isinstance(msg, AIMessage):
-            with st.chat_message("assistant", avatar=current_mode["icon"]):
-                st.write(msg.content)
-
-    if st.session_state.exited:
-        st.info("Session ended because you typed 0. Click **Reset Mood** to pick a mode again.")
-        if st.button("🔄 Choose Mode Again", type="primary"):
-            reset_mood(clear_history=True)
-            st.rerun()
+if extract_movie_clicked or extract_data_clicked:
+    if not para.strip():
+        st.warning("Please enter a paragraph first.")
     else:
-        prompt = st.chat_input("You: (Type 0 to exit)")
-        if prompt is not None:
-            prompt = prompt.strip()
-            if prompt == "0":
-                st.session_state.exited = True
-                st.rerun()
-            elif prompt:
-                user_msg = HumanMessage(content=prompt)
-                with st.chat_message("user", avatar="🧑"):
-                    st.write(prompt)
+        with st.spinner("Extracting movie information..."):
+            try:
+                prompt, parser = get_prompt_and_parser()
+                formatted_prompt = prompt.invoke({"paragraph": para})
+                raw_text = invoke_with_retry(formatted_prompt, api_key)
+                movie_data: Movie = parser.parse(raw_text)
 
-                payload = [
-                    SystemMessage(content=current_mode["system"]),
-                    *st.session_state.messages,
-                    user_msg,
-                ]
+                if extract_movie_clicked:
+                    render_movie_card(movie_data)
+                else:
+                    st.subheader("Structured Output")
+                    render_movie_card(movie_data)
+                    st.markdown("**Structured JSON Payload**")
+                    st.code(movie_data.model_dump_json(indent=2), language="json")
 
-                try:
-                    with st.spinner("Thinking..."):
-                        reply = invoke_with_retry(payload, api_key)
-                    st.session_state.messages.extend(
-                        [user_msg, AIMessage(content=reply)]
-                    )
-                    with st.chat_message("assistant", avatar=current_mode["icon"]):
-                        st.write(reply)
-                except Exception as e:
-                    st.error(f"Extraction/response failed after retries: {e}")
+                    st.subheader("Raw Model Output")
+                    st.code(raw_text, language="text")
+            except Exception as e:
+                st.error(f"Extraction failed: {e}")
