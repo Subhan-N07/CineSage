@@ -1,24 +1,29 @@
 import os
+import time
 import streamlit as st
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import RunnableConfig
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 load_dotenv()
 
-def get_api_key(name: str = "GOOGLE_API_KEY"):
-    value = os.getenv(name)
-    if value:
-        return value
-    try:
-        return st.secrets.get(name)
-    except Exception:
-        return None
+MODEL_CANDIDATES = [
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash"
+]
 
-api_key = get_api_key("GOOGLE_API_KEY")
-if api_key:
-    os.environ["GOOGLE_API_KEY"] = api_key
+TRANSIENT_TOKENS = (
+    "503",
+    "UNAVAILABLE",
+    "429",
+    "RESOURCE_EXHAUSTED",
+    "TIMEOUT",
+    "DEADLINE",
+)
 
 MODES = {
     1: {
@@ -43,6 +48,42 @@ MODES = {
         "system": "You are a sad AI agent. You respond with sadness.",
     },
 }
+
+
+def get_api_key(name: str = "GOOGLE_API_KEY"):
+    value = os.getenv(name)
+    if value:
+        return value
+    try:
+        return st.secrets.get(name)
+    except Exception:
+        return None
+
+
+def invoke_with_retry(messages, api_key: str) -> str:
+    last_err = None
+    for model_name in MODEL_CANDIDATES:
+        llm = ChatGoogleGenerativeAI(
+            model=model_name,
+            api_key=api_key,
+            max_retries=2,
+            timeout=45,
+        )
+        chain = llm | StrOutputParser()
+        for attempt in range(2):
+            try:
+                return chain.invoke(
+                    messages,
+                    config=RunnableConfig(run_name=f"mood_ai_{model_name}"),
+                )
+            except Exception as exc:
+                last_err = exc
+                msg = str(exc).upper()
+                if not any(token in msg for token in TRANSIENT_TOKENS):
+                    raise
+                time.sleep(1.2 * (attempt + 1))
+    raise last_err
+
 
 st.set_page_config(
     page_title="Mood AI Agent",
@@ -130,10 +171,14 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-if "chain" not in st.session_state:
-    st.session_state.chain = (
-        ChatGoogleGenerativeAI(model="gemini-3.8-flash") | StrOutputParser()
+api_key = get_api_key("GOOGLE_API_KEY")
+if api_key:
+    os.environ["GOOGLE_API_KEY"] = api_key
+else:
+    st.error(
+        "Missing `GOOGLE_API_KEY`. Add it to `.env` locally or to **Settings → Secrets** on Streamlit Community Cloud."
     )
+    st.stop()
 
 if "choice" not in st.session_state:
     st.session_state.choice = None
@@ -153,7 +198,7 @@ def reset_mood(clear_history: bool = True):
         st.session_state.messages = []
 
 
-# Step 1: Mode selection screen (mirrors choice 1, 2, 3)
+# Step 1: Mode selection screen
 if st.session_state.choice is None:
     st.subheader("Choose your AI mode")
 
@@ -177,9 +222,7 @@ if st.session_state.choice is None:
 
     if st.button("Start Chat", type="primary", use_container_width=True):
         st.session_state.choice = selected_choice
-        st.session_state.messages = [
-            SystemMessage(content=MODES[selected_choice]["system"])
-        ]
+        st.session_state.messages = []
         st.rerun()
 
 # Step 2: Chat screen
@@ -223,14 +266,23 @@ else:
                 st.session_state.exited = True
                 st.rerun()
             elif prompt:
-                st.session_state.messages.append(HumanMessage(content=prompt))
+                user_msg = HumanMessage(content=prompt)
                 with st.chat_message("user", avatar="🧑"):
                     st.write(prompt)
 
+                payload = [
+                    SystemMessage(content=current_mode["system"]),
+                    *st.session_state.messages,
+                    user_msg,
+                ]
+
                 try:
-                    reply = st.session_state.chain.invoke(st.session_state.messages)
-                    st.session_state.messages.append(AIMessage(content=reply))
+                    with st.spinner("Thinking..."):
+                        reply = invoke_with_retry(payload, api_key)
+                    st.session_state.messages.extend(
+                        [user_msg, AIMessage(content=reply)]
+                    )
                     with st.chat_message("assistant", avatar=current_mode["icon"]):
                         st.write(reply)
                 except Exception as e:
-                    st.error(f"Error: {e}")
+                    st.error(f"Extraction/response failed after retries: {e}")
